@@ -8,7 +8,14 @@ from dataclasses import dataclass
 from harvester_slot_index.combine_feed_parser.contracts import parse_slot_window
 from harvester_slot_index.header_width_index.contracts import PostingEntry, RuleEvaluationResult
 
-from .contracts import FleetCandidate, FleetSearchRequest, ScorerWeights
+from .contracts import (
+    DECISION_LEGACY_MIXED,
+    CountyDispatchPolicy,
+    FleetCandidate,
+    FleetSearchRequest,
+    ScorerWeights,
+)
+from .dispatch_policy import DispatchFeatures, decide_scope_leadership
 
 
 @dataclass(frozen=True)
@@ -22,6 +29,13 @@ class RawScoredItem:
     spatial_raw: float
     agronomic_raw: float
     reliability_raw: float
+    # Cross-county dispatch features (populated by the retriever from the plot context).
+    county_scope: str = "local"
+    is_local_county: bool = True
+    straight_distance_km: float = 0.0
+    road_distance_km: float = 0.0
+    eta_minutes: float = 0.0
+    arrival_on_time: bool | None = None
 
     @property
     def tie_key(self) -> tuple[str, str]:
@@ -78,6 +92,7 @@ def compute_raw_channels(
     distance_km: float,
     request: FleetSearchRequest,
     rule_result: RuleEvaluationResult,
+    dispatch: DispatchFeatures | None = None,
 ) -> RawScoredItem:
     """Compute raw multi-scale channel scores for one eligible harvester slot."""
     delta = entry.delta
@@ -100,6 +115,17 @@ def compute_raw_channels(
         spatial_raw=round(spatial_raw, 6),
         agronomic_raw=round(agronomic_raw, 6),
         reliability_raw=round(reliability_raw, 6),
+        county_scope=dispatch.county_scope if dispatch is not None else (
+            "local" if request.county_code and delta.county_code == request.county_code else "neighbor"
+        ),
+        is_local_county=(
+            dispatch.is_local if dispatch is not None
+            else bool(request.county_code and delta.county_code == request.county_code)
+        ),
+        straight_distance_km=dispatch.straight_distance_km if dispatch is not None else round(distance_km, 4),
+        road_distance_km=dispatch.road_distance_km if dispatch is not None else round(distance_km, 4),
+        eta_minutes=dispatch.eta_minutes if dispatch is not None else 0.0,
+        arrival_on_time=dispatch.arrival_on_time if dispatch is not None else None,
     )
 
 
@@ -176,6 +202,82 @@ def rank_candidates_isolated(
                 fused_score=fused[idx],
                 confidence_prob=probs[idx],
                 applied_rules=item.rule_result.applied_rule_ids,
+                county_scope=item.county_scope,
+                is_local_county=item.is_local_county,
+                straight_distance_km=item.straight_distance_km,
+                road_distance_km=item.road_distance_km,
+                eta_minutes=item.eta_minutes,
+                arrival_on_time=item.arrival_on_time,
+                transfer_feasible=True,
             )
         )
     return ranked
+
+
+@dataclass(frozen=True)
+class DispatchRankingResult:
+    """Final ranking plus the explicit county-scope merge decision and audit summary."""
+
+    candidates: tuple[FleetCandidate, ...]
+    decision: str | None
+    summary: dict
+
+
+def rank_dispatch_candidates(
+    raw_items: list[RawScoredItem],
+    weights: ScorerWeights,
+    fusion_mode: str,
+    top_k: int,
+    policy: CountyDispatchPolicy,
+) -> DispatchRankingResult:
+    """Rank with the county-aware overtaking policy or fall back to legacy mixed ranking.
+
+    In ``county_aware`` mode the local and neighbor scopes are calibrated/ranked
+    independently (radius expansion cannot perturb the local scope's internal order),
+    then merged according to the deterministic ETA-based leadership decision.
+    """
+    if not raw_items or top_k <= 0:
+        return DispatchRankingResult(candidates=(), decision=None, summary={})
+
+    if policy.ranking_mode != "county_aware":
+        legacy = rank_candidates_isolated(
+            raw_items=raw_items,
+            weights=weights,
+            fusion_mode=fusion_mode,
+            top_k=top_k,
+        )
+        return DispatchRankingResult(
+            candidates=tuple(legacy),
+            decision=DECISION_LEGACY_MIXED,
+            summary={"ranking_policy": "legacy_mixed", "candidate_count": len(raw_items)},
+        )
+
+    local_items = [item for item in raw_items if item.is_local_county]
+    neighbor_items = [item for item in raw_items if not item.is_local_county]
+
+    # Each scope gets its own request-isolated calibration context.
+    local_ranked = rank_candidates_isolated(
+        raw_items=local_items,
+        weights=weights,
+        fusion_mode=fusion_mode,
+        top_k=len(local_items),
+    )
+    neighbor_ranked = rank_candidates_isolated(
+        raw_items=neighbor_items,
+        weights=weights,
+        fusion_mode=fusion_mode,
+        top_k=len(neighbor_items),
+    )
+
+    leading_scope, decision, summary = decide_scope_leadership(raw_items, policy)
+
+    if leading_scope == "neighbor":
+        merged = list(neighbor_ranked) + list(local_ranked)
+    else:
+        merged = list(local_ranked) + list(neighbor_ranked)
+
+    return DispatchRankingResult(
+        candidates=tuple(merged[:top_k]),
+        decision=decision,
+        summary=summary,
+    )

@@ -97,17 +97,31 @@ def filter_nearby_shard_entries(
     lon: float,
     max_radius_km: float,
     tombstones: dict[str, TombstoneEntry],
+    include_cross_county: bool = False,
+    neighbor_county_codes: frozenset[str] | set[str] | tuple[str, ...] | None = None,
 ) -> list[tuple[str, PostingEntry, float]]:
-    """Query shards with strict config_hash check and tombstone exclusion."""
+    """Query shards with strict config_hash check and tombstone exclusion.
+
+    By default ``county_code`` restricts hits to shards of that county (the strict
+    single-county primitive). When ``include_cross_county`` is True, radius search also
+    returns entries from neighboring counties: every hit is still distance-filtered from
+    the query point (the parcel), so distance is always measured from the plot. If
+    ``neighbor_county_codes`` is provided it acts as an allow-list for cross-county
+    shards; otherwise any county whose entries fall inside the radius is eligible.
+    """
     if expected_config_hash is not None and snapshot.config_hash != expected_config_hash:
         raise ConfigHashMismatchError(
             f"Shard config_hash mismatch: snapshot={snapshot.config_hash}, expected={expected_config_hash}"
         )
+    neighbor_allowlist = frozenset(neighbor_county_codes or ())
     hits: list[tuple[str, PostingEntry, float]] = []
     for shard_id, entries in snapshot.shards.items():
         shard_county = shard_id.split(":", 1)[0]
         if county_code and shard_county != county_code:
-            continue
+            if not include_cross_county:
+                continue
+            if neighbor_allowlist and shard_county not in neighbor_allowlist:
+                continue
         for entry in entries:
             if entry.delta.machine_id in tombstones:
                 continue

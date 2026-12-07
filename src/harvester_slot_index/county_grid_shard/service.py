@@ -141,8 +141,14 @@ class CountyGridShardService:
         county_code: str | None = None,
         max_radius_km: float = 180.0,
         expected_config_hash: str | None = None,
+        include_cross_county: bool = False,
+        neighbor_county_codes: frozenset[str] | set[str] | tuple[str, ...] | None = None,
     ) -> list[tuple[str, PostingEntry, float]]:
-        """Query nearby county-grid shards while enforcing config_hash consistency."""
+        """Query nearby county-grid shards while enforcing config_hash consistency.
+
+        With ``include_cross_county=True`` the radius search also returns compliant
+        neighboring-county postings; distances are always computed from the query parcel.
+        """
         snap = self.get_active_snapshot()
         check_hash = expected_config_hash if expected_config_hash is not None else self._active_config_hash
         if snap.config_hash != check_hash:
@@ -157,6 +163,8 @@ class CountyGridShardService:
             lon=lon,
             max_radius_km=max_radius_km,
             tombstones=self._tombstones,
+            include_cross_county=include_cross_county,
+            neighbor_county_codes=neighbor_county_codes,
         )
 
     def shard_id_for(self, county_code: str, lat: float, lon: float) -> str:

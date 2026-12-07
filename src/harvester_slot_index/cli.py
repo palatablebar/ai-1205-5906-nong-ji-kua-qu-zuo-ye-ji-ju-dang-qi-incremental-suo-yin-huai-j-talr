@@ -25,6 +25,8 @@ from harvester_slot_index.harvest_epoch_swap import (
 )
 from harvester_slot_index.harvest_sync_audit import HarvestSyncAuditService
 from harvester_slot_index.header_width_index import HeaderWidthIndexService
+from harvester_slot_index.road_transfer import RoadTransferService
+from harvester_slot_index.road_transfer.contracts import iter_slot_deltas
 
 
 def _project_root() -> Path:
@@ -60,6 +62,7 @@ class HarvesterIndexRuntime:
 
         self.feed_parser = CombineFeedParserService(self.defaults_config)
         self.width_index = HeaderWidthIndexService(self.policy_config)
+        self.road_transfer = RoadTransferService(self.defaults_config.get("cross_county_dispatch"))
         self.grid_shard = CountyGridShardService(
             cell_deg=float(self.defaults_config.get("grid_cell_deg", 0.25)),
             initial_config_hash=init_hash,
@@ -71,6 +74,7 @@ class HarvesterIndexRuntime:
             width_service=self.width_index,
             defaults_config=self.defaults_config,
             initial_config_hash=init_hash,
+            transfer_service=self.road_transfer,
         )
         self.audit = HarvestSyncAuditService(self.wal_db, initial_config_hash=init_hash)
         self.epoch_swap = HarvestEpochSwapService(
@@ -93,9 +97,54 @@ class HarvesterIndexRuntime:
         expected_revision: int | None = None,
         mark_healthy: bool = True,
     ) -> dict[str, Any]:
-        """Parse feed, build inverted + grid segments, and swap WAL epoch pointer atomically."""
+        """Parse feed, verify cross-county transfers, build index, and swap WAL epoch."""
         parsed = self.feed_parser.ingest_feed(payload)
-        segment = self.width_index.build_segment(parsed.epoch_id, parsed.accepted)
+
+        # Publish-time road gate: for same-machine adjacent shifts crossing counties,
+        # verify the road transfer fits the gap before the later shift is published.
+        # Chain context includes slots persisted by earlier incremental epochs so that a
+        # cross-batch adjacent pair is checked too; only slots in THIS batch can be
+        # quarantined here. Duplicate (machine, window) rows from re-publishing an epoch
+        # are de-duplicated so identical re-ingests never look like overlapping legs.
+        prior_rows = self.wal_db.list_slot_segment_rows()
+        prior_deltas = iter_slot_deltas(prior_rows)
+        combined_chain: list[Any] = []
+        seen_slot_keys: set[tuple[str, str, str]] = set()
+        for slot in [*prior_deltas, *parsed.accepted]:
+            key = (slot.machine_id, slot.window_start, slot.window_end)
+            if key in seen_slot_keys:
+                continue
+            seen_slot_keys.add(key)
+            combined_chain.append(slot)
+
+        transfer_audit = self.road_transfer.audit(combined_chain)
+        transfer_report = transfer_audit.to_dict()
+        current_batch_keys = {(d.machine_id, d.window_start) for d in parsed.accepted}
+        blocked_current_keys = transfer_audit.blocked_slot_keys & current_batch_keys
+        blocked_legs = [
+            leg for leg in transfer_audit.blocked_legs if leg.blocked_slot_key in blocked_current_keys
+        ]
+        publishable_deltas = tuple(
+            d
+            for d in parsed.accepted
+            if (d.machine_id, d.window_start) not in blocked_current_keys
+        )
+        blocked_preview = [
+            {
+                "machine_id": leg.machine_id,
+                "window_start": leg.next_window_start,
+                "window_end": leg.next_window_end,
+                "from_county": leg.prev_county_code,
+                "to_county": leg.next_county_code,
+                "gap_minutes": leg.gap_minutes,
+                "required_minutes": leg.required_minutes,
+                "reason_code": leg.reason_code,
+                "detail": leg.detail,
+            }
+            for leg in blocked_legs
+        ]
+
+        segment = self.width_index.build_segment(parsed.epoch_id, publishable_deltas)
         config_hash = self.epoch_swap.derive_config_hash(
             self.defaults_config,
             self.policy_config,
@@ -109,7 +158,10 @@ class HarvesterIndexRuntime:
             posting_count=snapshot.total_postings,
             shard_count=len(snapshot.shards),
             suppressed_tombstones=snapshot.suppressed_by_tombstone,
-            note=f"Ingested {len(parsed.accepted)} slots, rejected {len(parsed.rejected)}",
+            note=(
+                f"Ingested {len(parsed.accepted)} slots, rejected {len(parsed.rejected)}, "
+                f"transfer-blocked {len(blocked_current_keys)}"
+            ),
         )
         swap_result = self.epoch_swap.publish_epoch(
             descriptor=descriptor,
@@ -120,8 +172,12 @@ class HarvesterIndexRuntime:
         return {
             "epoch_id": parsed.epoch_id,
             "accepted_count": len(parsed.accepted),
+            "published_count": len(publishable_deltas),
             "rejected_count": len(parsed.rejected),
             "deduplicated_count": parsed.deduplicated_count,
+            "transfer_check": transfer_report,
+            "transfer_blocked_count": len(blocked_current_keys),
+            "transfer_blocked_slots": blocked_preview,
             "rejected": [
                 {
                     "index": r.index,
@@ -185,6 +241,23 @@ class HarvesterIndexRuntime:
             max_radius_km=float(item.get("max_radius_km", 180.0)),
             top_k=int(item.get("top_k", 5)),
             fusion_mode=str(item["fusion_mode"]) if item.get("fusion_mode") else None,
+            include_neighbor_counties=(
+                bool(item["include_neighbor_counties"])
+                if item.get("include_neighbor_counties") is not None
+                else None
+            ),
+            ranking_mode=str(item["ranking_mode"]) if item.get("ranking_mode") else None,
+            neighbor_overtake_eta_advantage_minutes=(
+                float(item["neighbor_overtake_eta_advantage_minutes"])
+                if item.get("neighbor_overtake_eta_advantage_minutes") is not None
+                else None
+            ),
+            road_speed_kmh=float(item["road_speed_kmh"]) if item.get("road_speed_kmh") is not None else None,
+            road_detour_factor=(
+                float(item["road_detour_factor"]) if item.get("road_detour_factor") is not None else None
+            ),
+            arrive_by=str(item["arrive_by"]) if item.get("arrive_by") else None,
+            dispatch_at=str(item["dispatch_at"]) if item.get("dispatch_at") else None,
         )
 
 
@@ -291,6 +364,101 @@ def run_degraded_workflow() -> dict[str, Any]:
         }
 
 
+def run_urgent_dispatch_workflow() -> dict[str, Any]:
+    """Demonstrate cross-county radius retrieval, plot-county agronomy, transfer gate, and overtaking."""
+    sample_dir = _project_root() / "sample_data"
+    scenario_path = sample_dir / "urgent_cross_county_dispatch.json"
+    scenario_payload = load_json_file(scenario_path)
+    scenario = scenario_payload.get("scenario") or {}
+
+    with tempfile.TemporaryDirectory(prefix="harvester-urgent-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        runtime = HarvesterIndexRuntime(tmp_path / "urgent_wal.db")
+        publish_res = runtime.publish_feed_payload(scenario_payload, mark_healthy=True)
+
+        search_reports: list[dict[str, Any]] = []
+        for request_item in scenario.get("searches", []):
+            report = runtime.search_fleet_payload(request_item)
+            search_reports.append(
+                {
+                    "query_id": report.get("query_id"),
+                    "degraded": report.get("degraded"),
+                    "reason": report.get("reason"),
+                    "total_candidates": report.get("total_candidates"),
+                    "county_order_decision": report.get("county_order_decision"),
+                    "dispatch_summary": report.get("dispatch_summary"),
+                    "candidate_order": [
+                        {
+                            "rank": idx + 1,
+                            "machine_id": c["machine_id"],
+                            "window_start": c["window_start"],
+                            "county_code": c["county_code"],
+                            "county_scope": c["county_scope"],
+                            "distance_km": c["distance_km"],
+                            "road_distance_km": c["road_distance_km"],
+                            "eta_minutes": c["eta_minutes"],
+                            "fused_score": c["fused_score"],
+                            "applied_rules": c["applied_rules"],
+                        }
+                        for idx, c in enumerate(report.get("candidates", []))
+                    ],
+                }
+            )
+
+        # Explicit assertions baked into the demo so the workflow self-verifies the spec.
+        r180 = next(r for r in search_reports if r["query_id"] == "urgent-r180-neighbor-overtake")
+        ids_r180 = [c["machine_id"] for c in r180["candidate_order"]]
+        r30 = next(r for r in search_reports if r["query_id"] == "urgent-r30-neighbors-only")
+        r_threshold = next(
+            r for r in search_reports if r["query_id"] == "urgent-r180-high-threshold-local-first"
+        )
+        checks = {
+            "wide_neighbor_rejected_by_plot_county_cap": all(
+                c["machine_id"] != "HV-411481-WIDE-BANNED"
+                for r in search_reports
+                for c in r["candidate_order"]
+            ),
+            "infeasible_cross_county_shift_absent": all(
+                not (c["machine_id"] == "HV-TRANSFER-BAD" and c["window_start"] == "2026-06-07T06:30:00+00:00")
+                for r in search_reports
+                for c in r["candidate_order"]
+            ),
+            "publish_transfer_blocked_bad_shift": publish_res["transfer_blocked_count"] >= 1
+            and any(
+                slot["machine_id"] == "HV-TRANSFER-BAD"
+                and slot["window_start"] == "2026-06-07T06:30:00+00:00"
+                for slot in publish_res["transfer_blocked_slots"]
+            ),
+            "fast_neighbor_leads_at_default_threshold": (
+                r180["county_order_decision"] == "NEIGHBOR_FIRST"
+                and ids_r180
+                and r180["candidate_order"][0]["county_scope"] == "neighbor"
+            ),
+            "high_threshold_restores_local_first": (
+                r_threshold["county_order_decision"] == "LOCAL_FIRST"
+                and r_threshold["candidate_order"][0]["county_scope"] == "local"
+            ),
+            "radius_30_returns_only_nearby_neighbors": (
+                r30["county_order_decision"] == "NEIGHBOR_ONLY"
+                and all(c["county_scope"] == "neighbor" for c in r30["candidate_order"])
+            ),
+        }
+        return {
+            "mode": "urgent-dispatch",
+            "scenario_title": scenario.get("title", ""),
+            "publish": {
+                "epoch_id": publish_res["epoch_id"],
+                "accepted_count": publish_res["accepted_count"],
+                "published_count": publish_res["published_count"],
+                "transfer_blocked_count": publish_res["transfer_blocked_count"],
+                "transfer_check": publish_res["transfer_check"],
+            },
+            "searches": search_reports,
+            "self_checks": checks,
+            "all_checks_passed": all(checks.values()),
+        }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="harvester-slot-index",
@@ -300,6 +468,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("demo", help="Run full incremental index, search, and fault-revert demo")
     sub.add_parser("degraded", help="Run degraded edge-case validation workflow")
+    sub.add_parser(
+        "urgent-dispatch",
+        help="Run cross-county urgent harvest dispatch scenario (transfer gate + neighbor overtaking)",
+    )
 
     pub = sub.add_parser("publish-feed", help="Ingest a harvester slot delta feed JSON file")
     pub.add_argument("--feed", required=True, help="Path to feed JSON payload")
@@ -322,6 +494,8 @@ def main(argv: list[str] | None = None) -> int:
         out = run_demo_workflow()
     elif args.command == "degraded":
         out = run_degraded_workflow()
+    elif args.command == "urgent-dispatch":
+        out = run_urgent_dispatch_workflow()
     elif args.command == "publish-feed":
         runtime = HarvesterIndexRuntime(args.db)
         out = runtime.publish_feed_payload(

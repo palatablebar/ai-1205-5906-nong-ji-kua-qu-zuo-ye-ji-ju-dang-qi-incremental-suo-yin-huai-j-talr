@@ -56,3 +56,42 @@
 | `voucher_digest` | `TEXT` | `NOT NULL` | 64 位 SHA-256 防篡改摘要 |
 | `detail_json` | `TEXT` | `NOT NULL` | 详细上下文 JSON |
 | `created_at` | `TEXT` | `NOT NULL` | 凭证生成 UTC 时间 |
+
+## 3. 跨县抢收调度扩展（`cross_county_dispatch` 配置与检索字段）
+
+### 3.1 `configs/harvester_defaults.json` → `cross_county_dispatch`
+
+| 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `ranking_mode` | `string` | `county_aware` | `county_aware`（分县 scope + ETA 超越裁决）或 `legacy_mixed`（旧单池混排） |
+| `include_neighbor_counties` | `bool` | `true` | 半径检索是否纳入异县机具（M3 原语仍默认严格单县，由 M6 显式开启） |
+| `road_speed_kmh` | `float` | `40.0` | 公路转场平均时速 |
+| `road_detour_factor` | `float` | `1.3` | 公路里程相对 Haversine 直线的绕行系数（≥1） |
+| `transfer_buffer_minutes` | `float` | `0.0` | 相邻班次转场核验附加安全余量 |
+| `arrival_buffer_minutes` | `float` | `0.0` | 地块到点 ETA 核验附加余量 |
+| `enforce_cross_county_only` | `bool` | `true` | 仅对跨县相邻腿强制执行转场闸门 |
+| `neighbor_overtake_eta_advantage_minutes` | `float` | `0.0` | 邻县最快 ETA 比本县最快 ETA 少至少该分钟数才让邻 scope 领先（滞后阈值） |
+| `prefer_on_time_neighbor` | `bool` | `true` | 提供 `dispatch_at/arrive_by` 时，邻机可到点而本县机均不可到点则邻机领先 |
+| `county_neighbors` | `object<county, string[]>` | `{}` | 地块县 → 显式邻县白名单；缺省按半径覆盖 |
+| `county_pair_routes` | `list<object>` | `[]` | 县对实测路线覆盖：`from_county/to_county/road_distance_km?/travel_minutes?`，双向匹配 |
+
+### 3.2 `FleetSearchRequest` 新增可选字段
+
+`include_neighbor_counties: bool | null`、`ranking_mode: str | null`、`neighbor_overtake_eta_advantage_minutes: float | null`、`road_speed_kmh: float | null`、`road_detour_factor: float | null`、`arrive_by: ISO-8601 | null`（默认取 `window_start` 为到点截止）、`dispatch_at: ISO-8601 | null`（提供后才计算 `arrival_on_time`）。
+
+### 3.3 `FleetCandidate` / `FleetSearchResponse` 新增输出
+
+| 位置 | 字段 | 说明 |
+| --- | --- | --- |
+| candidate | `county_scope` | `local`（与地块同县）/ `neighbor`（异县） |
+| candidate | `is_local_county` | 是否地块所在县机具 |
+| candidate | `straight_distance_km` | 地块到机具集结地的 Haversine 直线距离 |
+| candidate | `road_distance_km` | 公路估算里程（绕行系数或县对覆盖） |
+| candidate | `eta_minutes` | 公路到地块预计分钟数（从地块量算，与距离同源） |
+| candidate | `arrival_on_time` | 给定 `dispatch_at` 时的到点判定；否则 `null` |
+| candidate | `transfer_feasible` | 是否通过同机相邻班次转场闸门（检索路径恒为 true，阻断项已被剔除） |
+| response | `county_order_decision` | `LOCAL_FIRST` / `NEIGHBOR_FIRST` / `LOCAL_ONLY` / `NEIGHBOR_ONLY` / `LEGACY_MIXED` |
+| response | `dispatch_summary` | 两 scope 候选数、最优 ETA、ETA 优势分钟、阈值与命中规则 |
+| response | `transfer_audit` | 活跃快照全部相邻腿的转场审计（含 `blocked_slots`、`reason_code`、gap/required） |
+
+发布响应另含 `published_count`、`transfer_blocked_count`、`transfer_check`（完整 `TransferAudit`）与 `transfer_blocked_slots` 明细；错误码 `ERR_CROSS_COUNTY_TRANSFER_UNFEASIBLE` 表示后续班次无法在相邻间隔内完成跨县公路转场。

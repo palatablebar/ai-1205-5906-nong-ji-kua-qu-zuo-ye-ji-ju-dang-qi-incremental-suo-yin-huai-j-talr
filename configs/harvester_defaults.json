@@ -17,5 +17,18 @@
   },
   "supported_crops": ["wheat", "corn", "rice", "rapeseed", "soybean"],
   "supported_drives": ["crawler", "wheeled"],
-  "max_search_radius_km": 180.0
+  "max_search_radius_km": 180.0,
+  "cross_county_dispatch": {
+    "ranking_mode": "county_aware",
+    "include_neighbor_counties": true,
+    "road_speed_kmh": 40.0,
+    "road_detour_factor": 1.3,
+    "transfer_buffer_minutes": 0.0,
+    "arrival_buffer_minutes": 0.0,
+    "enforce_cross_county_only": true,
+    "neighbor_overtake_eta_advantage_minutes": 0.0,
+    "prefer_on_time_neighbor": true,
+    "county_neighbors": {},
+    "county_pair_routes": []
+  }
 }

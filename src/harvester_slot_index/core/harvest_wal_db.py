@@ -351,6 +351,29 @@ class HarvestWalDB:
             finally:
                 conn.close()
 
+    def list_slot_segment_rows(self, epoch_id: str | None = None) -> list[dict[str, Any]]:
+        """Return persisted shard-row payloads (each embedding its normalized delta).
+
+        Used by the publish-time road transfer gate to chain a newly ingested adjacent
+        shift against the same machine's slots from earlier incremental epochs.
+        """
+        conn = self.connect()
+        try:
+            if epoch_id is None:
+                rows = conn.execute(
+                    "SELECT payload_json FROM harvest_slot_segments "
+                    "ORDER BY epoch_id, machine_id, window_start;"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT payload_json FROM harvest_slot_segments WHERE epoch_id = ? "
+                    "ORDER BY machine_id, window_start;",
+                    (epoch_id,),
+                ).fetchall()
+            return [json.loads(row["payload_json"]) for row in rows]
+        finally:
+            conn.close()
+
     def append_sync_ledger(
         self,
         event_id: str,

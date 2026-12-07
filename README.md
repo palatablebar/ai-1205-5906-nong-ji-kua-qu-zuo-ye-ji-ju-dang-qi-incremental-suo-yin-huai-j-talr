@@ -13,11 +13,12 @@
 - **SQLite WAL 乐观锁世代切换 (`harvest_epoch_swap`)**：通过 `BEGIN IMMEDIATE` 与 `revision` 乐观锁原子切换活跃世代指针，并将最新 `config_hash` 广播刷新至 `county_grid_shard`、`fleet_avail_retriever` 与 `harvest_sync_audit`。
 - **坏机撤单回滚 (`clutch_fault_revert`)**：针对脱粒离合打滑、液压泵失压等故障生成撤单回滚单，写入不可复活 Tombstone 并回滚至健康世代。
 - **多路检索校准排序 (`fleet_avail_retriever`)**：对空间邻近度、农艺匹配度与档期可靠度执行 Z-Score / RRF 多路校准融合、局部极值平移 Softmax、空候选安全返回及 `batch=1` 与 `batch=N` 一致性保障。
+- **跨县抢收调度与公路转场核验 (`road_transfer` + M6 县域策略)**：半径检索默认纳入半径内合规邻县机具且距离一律从地块量算；邻县机具按地块所在县裁决农艺限制；同机相邻班次跨县时先用公路里程/时速（支持县对实测路线覆盖）核对转场耗时，赶不到的后续班次在发布前隔离且不会进入检索；排序采用县域分 scope 校准 + 显式邻机超越阈值（ETA 优势/到点可行性），既避免本县优先压住更快邻机，又保证扩圈时本县机具排序不随候选池波动。
 - **审计凭证与原子快照导出 (`harvest_sync_audit`)**：基于 SHA-256 生成不可篡改凭证，并通过 `tempfile` + `os.fsync` + `os.replace` 原子导出 JSON 快照。
 
 ## 快速运行
 
-### 运行单元测试（48 项）
+### 运行单元测试（67 项）
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -28,7 +29,10 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 ```bash
 PYTHONPATH=src python3 -m harvester_slot_index.cli demo
 PYTHONPATH=src python3 -m harvester_slot_index.cli degraded
+PYTHONPATH=src python3 -m harvester_slot_index.cli urgent-dispatch
 ```
+
+`urgent-dispatch` 以 `sample_data/urgent_cross_county_dispatch.json` 为夹具，端到端演示：发布时拦截跨县转场赶不到的 `HV-TRANSFER-BAD` 班次、半径 30km 仅命中邻县合规机、半径 180km 时更快邻机（ETA 15 分钟 vs 本县 78 分钟）按策略超越本县机，以及把超越阈值调高到 120 分钟后恢复本县优先；输出含 `self_checks` 全部断言结果。
 
 ### 启动 HTTP 服务或 Docker Compose
 
